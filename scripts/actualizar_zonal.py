@@ -31,6 +31,7 @@ import datetime as dt
 import json
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 import openpyxl
@@ -50,6 +51,12 @@ def log(msg: str) -> None:
 
 def limpio(s) -> str:
     return re.sub(r"\s+", " ", str(s or "")).strip()
+
+
+def normalizado(s) -> str:
+    """Texto comparable: sin mayúsculas, tildes ni diferencias de espacios."""
+    s = unicodedata.normalize("NFKD", limpio(s)).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"\s+", " ", s).strip().lower()
 
 
 # ---------------------------------------------------------------- Outlook (solo lectura)
@@ -114,18 +121,31 @@ def cant_txt(v) -> str | None:
         return None
 
 
+def fila_matriz_citroen(ws) -> int | None:
+    """Encuentra la cabecera de una matriz aunque la hoja o la fila hayan cambiado."""
+    for r in range(1, min(ws.max_row, 60) + 1):
+        valores = [normalizado(c.value) for c in ws[r]]
+        colores = sum(v.startswith(("color", "blanco", "gris", "azul", "negro", "rojo", "verde", "plata", "bleu"))
+                      for v in valores)
+        if any(v in ("modelo/version", "modelo", "etiquetas de fila") for v in valores) and \
+                (colores >= 2 or (normalizado(ws.title).startswith("citr") and colores)):
+            return r
+    return None
+
+
 def hoja_citroen(wb) -> str | None:
-    """La hoja viene a veces mal escrita ("Citreon", 09-10-2026): basta con que empiece con "Citr"."""
-    return next((n for n in wb.sheetnames if limpio(n).lower().startswith("citr")), None)
+    """Reconoce la matriz por su cabecera, sin depender del nombre de la hoja."""
+    return next((ws.title for ws in wb.worksheets if fila_matriz_citroen(ws)), None)
 
 
 def leer_citroen(wb) -> dict:
     """Matriz de Benjamín: Chile seguido de uno o más bloques de tránsito."""
     ws = wb[hoja_citroen(wb)]
-    fila_cab = next(r for r in range(1, 10)
-                    if any(limpio(c.value).lower() == "modelo/versión" for c in ws[r]))
+    fila_cab = fila_matriz_citroen(ws)
+    if fila_cab is None:
+        raise ValueError("no encontré la cabecera de la matriz Citroën")
     cab = {c.column: limpio(c.value) for c in ws[fila_cab] if c.value is not None}
-    cols_modelo = sorted(col for col, v in cab.items() if v.lower() == "modelo/versión")
+    cols_modelo = sorted(col for col, v in cab.items() if normalizado(v) in ("modelo/version", "modelo", "etiquetas de fila"))
     if not cols_modelo:
         raise ValueError("no encontré bloques 'Modelo/Versión'")
 
@@ -160,6 +180,13 @@ def leer_citroen(wb) -> dict:
     bloques = []
     for i, col_modelo in enumerate(cols_modelo):
         col_fin = cols_modelo[i + 1] if i + 1 < len(cols_modelo) else max(cab) + 1
+        # Algunas matrices nuevas agregan una columna de segmento (VP/VU) justo
+        # después de "Modelo/Versión"; el nombre del modelo queda una columna a la derecha.
+        siguiente = col_modelo + 1
+        modelos_aqui = sum(bool(limpio(ws.cell(r, col_modelo).value)) for r in range(fila_cab + 1, ws.max_row + 1))
+        modelos_derecha = sum(bool(limpio(ws.cell(r, siguiente).value)) for r in range(fila_cab + 1, ws.max_row + 1))
+        if siguiente < col_fin and not limpio(ws.cell(fila_cab, siguiente).value) and modelos_derecha > modelos_aqui:
+            col_modelo = siguiente
         # Algunos envíos escriben "ENTERGAS DESDE"; se reconocen ambas grafías
         # dentro del bloque, sin confundirlo con el bloque vecino.
         col_entrega = next((col for col in range(col_modelo + 1, col_fin)
@@ -168,18 +195,68 @@ def leer_citroen(wb) -> dict:
     return {"chile": bloques[0], "transito": [item for b in bloques[1:] for item in b]}
 
 
+SINONIMOS = {
+    "marca": ("brand", "marca", "marca vehiculo"),
+    "modelo": ("modelo eds", "modelo", "model"),
+    "version": ("cdc eds", "version", "vehicle description", "descripcion vehiculo"),
+    "color": ("color description", "color", "colour", "descripcion color", "tono"),
+    "ubicacion": ("location", "entrega", "status", "vessel", "ubicacion actual", "ubicacion", "estado"),
+    "codigo": ("codigo sap", "cod sap", "codigo", "sap code"),
+}
+
+
+def _columna_por_contenido(ws, fila_cab: int, campo: str) -> int | None:
+    """Respaldo conservador cuando el rótulo cambió: solo acepta señales inequívocas."""
+    limite = min(ws.max_row, fila_cab + 250)
+    for col in range(1, ws.max_column + 1):
+        valores = [normalizado(ws.cell(r, col).value) for r in range(fila_cab + 1, limite + 1)]
+        valores = [v for v in valores if v]
+        if not valores:
+            continue
+        if campo == "marca" and sum(v in {"peugeot", "opel", "citroen", "citroen"} for v in valores) >= 3:
+            return col
+        if campo == "ubicacion" and sum(
+            v in {"piso", "en chile", "chile", "transito", "transito chile"} or
+            any(x in v for x in ("entrega", "vessel", "buque", "barco", "morning", "glovis", "grande", "tamesis", "thames", "tosca", "parana"))
+            for v in valores) >= 3:
+            return col
+    return None
+
+
+def mapa_lista_unidades(ws) -> tuple[int, dict[str, int]]:
+    """Ubica una tabla de unidades y sus campos por significado, no por posición."""
+    for fila in range(1, min(ws.max_row, 60) + 1):
+        cab = {col: normalizado(ws.cell(fila, col).value) for col in range(1, ws.max_column + 1)}
+        mapa = {}
+        for campo, aliases in SINONIMOS.items():
+            for alias in aliases:
+                col = next((c for c, valor in cab.items() if valor == alias), None)
+                if col is not None:
+                    mapa[campo] = col
+                    break
+        for campo in ("marca", "ubicacion"):
+            if campo not in mapa:
+                col = _columna_por_contenido(ws, fila, campo)
+                if col is not None:
+                    mapa[campo] = col
+        if all(campo in mapa for campo in ("marca", "modelo", "version", "color", "ubicacion")):
+            return fila, mapa
+    raise ValueError("no pude mapear con seguridad marca, modelo, versión, color y ubicación")
+
+
 def leer_peugeot(wb) -> dict:
     """Lista de Cristian: una fila por unidad. Se cuenta por versión x color, Chile vs tránsito."""
-    ws = wb.worksheets[0]
-    filas = ws.iter_rows(values_only=True)
-    cab = [limpio(c) for c in next(filas)]
-    # Desde el 13-10-2026 Cristian manda otro formato: "Entrega" (Piso / Fines Noviembre) en vez de
-    # "Location", "Modelo" en vez de "Modelo EDS" y "Color" en vez de "Color description".
-    alias = {"Modelo EDS": ("Modelo EDS", "Modelo"), "Color description": ("Color description", "Color"),
-             "Location": ("Location", "Entrega", "Status"),
-             "CDC EDS": ("CDC EDS", "Vehicle Description")}
-    i = {k: next(cab.index(n) for n in alias.get(k, (k,)) if n in cab)
-         for k in ("Brand", "Modelo EDS", "CDC EDS", "Color description", "Location")}
+    encontrada = None
+    for ws in wb.worksheets:
+        try:
+            fila_cab, campos = mapa_lista_unidades(ws)
+            encontrada = ws, fila_cab, campos
+            break
+        except ValueError:
+            pass
+    if not encontrada:
+        raise ValueError("no encontré una lista de unidades con campos mínimos seguros")
+    ws, fila_cab, i = encontrada
 
     def texto(v) -> str:                               # el modelo puede venir como número (3008 / 3008.0)
         if isinstance(v, float) and v.is_integer():
@@ -197,15 +274,17 @@ def leer_peugeot(wb) -> dict:
         return lugar
     grupos = collections.defaultdict(collections.Counter)
     familia = {}
-    for f in filas:
-        if limpio(f[i["Brand"]]).lower() != "peugeot":
+    for f in ws.iter_rows(min_row=fila_cab + 1, values_only=True):
+        if normalizado(f[i["marca"] - 1]) != "peugeot":
             continue
-        version, color, lugar = limpio(f[i["CDC EDS"]]), limpio(f[i["Color description"]]).upper(), limpio(f[i["Location"]])
+        version = limpio(f[i["version"] - 1])
+        color = limpio(f[i["color"] - 1]).upper()
+        lugar = limpio(f[i["ubicacion"] - 1])
         if not version:
             continue
         donde = normaliza_lugar(lugar)                 # "chile" o "Fines Noviembre" / "Fines Diciembre"
         grupos[(donde, version)][color] += 1
-        familia[version] = texto(f[i["Modelo EDS"]])
+        familia[version] = texto(f[i["modelo"] - 1])
     meses = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
              "septiembre", "octubre", "noviembre", "diciembre"]
     hoy = dt.date.today().month
@@ -231,10 +310,10 @@ def leer_planilla(ruta: Path) -> tuple[str, dict]:
     wb = openpyxl.load_workbook(ruta, data_only=True)
     if hoja_citroen(wb):
         return "citroen", leer_citroen(wb)
-    primera = [limpio(c.value) for c in next(wb.worksheets[0].iter_rows(max_row=1))]
-    if "Brand" in primera and {"CDC EDS", "Vehicle Description"} & set(primera) \
-            and {"Location", "Entrega", "Status"} & set(primera):
+    try:
         return "peugeot", leer_peugeot(wb)
+    except ValueError:
+        pass
     raise ValueError("no reconozco el formato (ni la matriz de Citroën ni la lista de Peugeot)")
 
 
@@ -266,6 +345,20 @@ def zonal_actual(html: str) -> dict:
 def escribir(html: str, zonal: dict) -> str:
     txt = json.dumps(zonal, ensure_ascii=False, separators=(",", ":"))
     return BLOQUE_RE.sub(lambda _: f"const zonal = {txt};\n", html, count=1)
+
+
+def total_unidades(datos: dict) -> int:
+    """Total comparable: +10 se conserva como la cota mínima que ya muestra la página."""
+    return sum(int(c["cant"].lstrip("+"))
+               for zona in ("chile", "transito") for it in datos.get(zona, []) for c in it["colores"])
+
+
+def cambio_razonable(previo: dict, datos: dict) -> bool:
+    """Evita publicar un recorte masivo por una planilla incompleta o mal mapeada."""
+    anterior, nuevo = total_unidades(previo), total_unidades(datos)
+    if anterior < 20:  # Con bases pequeñas una variación normal parece enorme.
+        return True
+    return nuevo > 0 and anterior / 4 <= nuevo <= anterior * 4
 
 
 def git(*args: str) -> str:
@@ -313,6 +406,10 @@ def main() -> None:
             publicado = None
         if publicado and fecha < publicado:
             log(f"   {marca}: planilla del {f} es más vieja que la publicada ({previo['fecha']}), se ignora.")
+            continue
+        if previo and not cambio_razonable(previo, datos):
+            log(f"   {marca}: NO se publica: total nuevo {total_unidades(datos)} vs {total_unidades(previo)} "
+                "supera el rango de cordura (entre 1/4 y 4x). Esa marca queda como estaba.")
             continue
         uds = lambda xs: sum(int(c["cant"].lstrip("+")) for it in xs for c in it["colores"])
         log(f"   {marca}: corte {f} · en Chile {len(datos['chile'])} versiones (~{uds(datos['chile'])} uds) · "
