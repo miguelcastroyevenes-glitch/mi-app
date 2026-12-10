@@ -38,9 +38,10 @@ def registrar(texto: str) -> None:
 
 def cargar_estado() -> dict:
     if not ESTADO.exists():
-        return {"trabajados": [], "avisos": []}
+        return {"trabajados": [], "avisos": [], "procesados": {}, "duplicados": []}
     datos = json.loads(ESTADO.read_text(encoding="utf-8"))
-    return {"trabajados": datos.get("trabajados", []), "avisos": datos.get("avisos", [])}
+    return {"trabajados": datos.get("trabajados", []), "avisos": datos.get("avisos", []),
+            "procesados": datos.get("procesados", {}), "duplicados": datos.get("duplicados", [])}
 
 
 def guardar_estado(datos: dict, simular: bool) -> None:
@@ -61,8 +62,9 @@ def fecha_asunto(asunto: str) -> str | None:
 
 def es_respuesta_valida(correo: dict) -> bool:
     asunto = correo.get("subject", "")
+    remitentes_autorizados = {MIGUEL, *(correo.lower() for correo in CORREOS_VENDEDORES.values())}
     return (asunto.startswith(("Re:", "RE:")) and ASUNTO_BASE in asunto
-            and correo.get("sender", "").lower() == MIGUEL
+            and correo.get("sender", "").lower() in remitentes_autorizados
             and any(a.get("extension", "").lower() in IMAGENES and not a.get("hidden")
                     and not a.get("inline") for a in correo.get("attachments", [])))
 
@@ -78,16 +80,50 @@ def seleccionar_respuestas(correos: list[dict], trabajados: set[str]) -> list[di
     return resultado
 
 
-def debe_avisar(hora: str, robot_hoy: bool, hay_foto: bool, aviso_ya: bool) -> bool:
-    return hora >= "12:00" and robot_hoy and not hay_foto and not aviso_ya
+def nivel_aviso_falta(hora: str, robot_hoy: bool, hay_foto: bool) -> str | None:
+    if not robot_hoy or hay_foto:
+        return None
+    if hora >= "15:00":
+        return "miguel-15"
+    if hora >= "12:00":
+        return "vendedores-12"
+    return None
 
 
 def reservar_aviso(estado: dict, fecha: dt.date, hora: str, robot_hoy: bool, hay_foto: bool) -> bool:
     """Reserva el aviso antes del envío para que una corrida posterior no lo repita."""
-    clave = fecha.isoformat()
-    if not debe_avisar(hora, robot_hoy, hay_foto, clave in estado["avisos"]):
+    nivel = nivel_aviso_falta(hora, robot_hoy, hay_foto)
+    clave = f"{nivel}-{fecha.isoformat()}" if nivel else ""
+    if not nivel or clave in estado["avisos"]:
         return False
     estado["avisos"].append(clave)
+    return True
+
+
+def aviso_falta_foto(fecha: dt.date, hora: str) -> dict:
+    """Prepara el aviso correspondiente; no envía correo."""
+    nivel = "miguel-15" if hora >= "15:00" else "vendedores-12"
+    if nivel == "vendedores-12":
+        return {
+            "asunto": "Falta la revisión de stock de hoy",
+            "cuerpo": "Equipo: aún no llega la foto de la hoja marcada del conteo de stock. En cuanto alguien responda el correo de las 9:00 con la foto, el sistema cuadra el stock solo. Gracias.",
+            "para": list(CORREOS_VENDEDORES.values()), "cc": [MIGUEL],
+        }
+    return {
+        "asunto": f"Falta la foto del conteo de hoy · {fecha:%d-%m-%Y}",
+        "cuerpo": "Falta la foto del conteo de hoy.", "para": [MIGUEL], "cc": [],
+    }
+
+
+def registrar_duplicado(estado: dict, correo: dict, fecha: str) -> bool:
+    """Reserva una alerta por correo adicional, sin confundir la foto ya procesada."""
+    correo_id = str(correo.get("id", ""))
+    original = estado.get("procesados", {}).get(fecha)
+    if not original:  # estado heredado: fecha trabajada sin id guardado, no se puede distinguir
+        return False
+    if not correo_id or correo_id == original or correo_id in estado["duplicados"]:
+        return False
+    estado["duplicados"].append(correo_id)
     return True
 
 
@@ -175,7 +211,7 @@ def correos_outlook(desde: dt.date) -> tuple[list[dict], bool]:
                     cuerpo = str(item.Body or "")
                 except Exception:
                     cuerpo = ""
-                correos.append({"subject": asunto, "sender": smtp_remitente(item), "body": cuerpo, "attachments": [
+                correos.append({"id": str(item.EntryID), "subject": asunto, "sender": smtp_remitente(item), "body": cuerpo, "attachments": [
                     {"extension": Path(str(a.FileName)).suffix, "hidden": False, "inline": False, "object": a} for a in fotos], "item": item})
     return correos, robot_hoy
 
@@ -204,12 +240,24 @@ def foto_para_ia(foto: Path) -> tuple[str, bytes]:
         lado = int(lado * 0.8)
 
 
+RUTA_LLAVE_VIGILANTE = Path(r"C:\Proyectos\app-deal\vigilante.env")
+RUTA_LLAVE_ANTIGUA = Path(r"C:\Proyectos\asistente-ventas\.env")
+
+
+def cargar_llave_ia(ruta_vigilante: Path = RUTA_LLAVE_VIGILANTE, ruta_antigua: Path = RUTA_LLAVE_ANTIGUA) -> str:
+    """Llave de IA: primero la del vigilante, de respaldo la ruta antigua."""
+    from dotenv import dotenv_values
+    for ruta in (Path(ruta_vigilante), Path(ruta_antigua)):
+        if ruta.exists():
+            llave = dotenv_values(ruta).get("ANTHROPIC_API_KEY", "")
+            if llave:
+                return llave
+    raise RuntimeError(f"No hay llave de IA en {ruta_vigilante} ni en {ruta_antigua}.")
+
+
 def leer_foto(foto: Path) -> dict:
     from anthropic import Anthropic
-    from dotenv import dotenv_values
-    llave = dotenv_values(r"C:\Proyectos\asistente-ventas\.env").get("ANTHROPIC_API_KEY", "")
-    if not llave:
-        raise RuntimeError("No hay llave de IA en C:\\Proyectos\\asistente-ventas\\.env.")
+    llave = cargar_llave_ia()
     pedido = '''Hoja de conteo físico. El equipo marca con una X el auto que NO está; la X puede quedar dentro de la columna REV LOCAL, al lado o fuera del margen derecho de su fila.
 Por cada código impreso en la columna "Cód. interno", fila por fila, di si su fila tiene una X.
 Puntos, ticks, rayitas, comas o cualquier marca que no sea una X NO cuentan: esa fila es vacio.
@@ -416,36 +464,26 @@ def enviar_correo_vendedor(para: str, asunto: str, cuerpo: str) -> None:
     nuevo.Send()
 
 
-def enviar_correo_nuevo(asunto: str, cuerpo: str, excel: Path | None = None) -> None:
+def enviar_correo_nuevo(asunto: str, cuerpo: str, excel: Path | None = None,
+                        para: list[str] | None = None, cc: list[str] | None = None) -> None:
     import win32com.client
+    para, cc = para or [MIGUEL], cc or []
+    validar_destinatarios([*para, *cc])
     app = win32com.client.Dispatch("Outlook.Application")
     nuevo = app.CreateItem(0)
-    nuevo.To = MIGUEL
-    nuevo.CC = ""
+    nuevo.To = "; ".join(para)
+    nuevo.CC = "; ".join(cc)
     nuevo.BCC = ""
     nuevo.Subject = asunto
     nuevo.Body = cuerpo
     if excel is not None:
         nuevo.Attachments.Add(str(excel))
-    validar_destinatarios([MIGUEL])
     nuevo.Send()
 
 
 def enviar_resultado(correo, asunto: str, cuerpo: str, excel: Path) -> None:
-    """Responde en el hilo; si falla, crea un correo nuevo solo a Miguel."""
-    try:
-        respuesta = correo.Reply()
-        respuesta.To = MIGUEL
-        respuesta.CC = ""
-        respuesta.BCC = ""
-        respuesta.Subject = asunto
-        respuesta.Body = cuerpo
-        respuesta.Attachments.Add(str(excel))
-        validar_destinatarios([MIGUEL])
-        respuesta.Send()
-    except Exception as exc:
-        registrar(f"Falló Reply(); se enviará correo nuevo: {exc}")
-        enviar_correo_nuevo(asunto, cuerpo, excel)
+    """El resultado siempre sale como correo nuevo y solo a Miguel."""
+    enviar_correo_nuevo(asunto, cuerpo, excel)
 
 
 _CORTE_CITA = re.compile(r"^\s*(De:|From:|Enviado el:|Sent:|Enviado desde mi |Sent from my |Obtener Outlook para |Get Outlook for |-{2,}\s*Original|_{5,}|El .{0,80}escribi[oó]:|On .{0,80}wrote:)", re.IGNORECASE | re.MULTILINE)
@@ -524,14 +562,28 @@ def main() -> int:
                 and es_respuesta_valida(correo)
                 for correo in correos
             )
+            duplicados = [correo for correo in correos
+                          if es_respuesta_valida(correo)
+                          and fecha_asunto(correo["subject"]) in estado["trabajados"]
+                          and registrar_duplicado(estado, correo, fecha_asunto(correo["subject"]))]
+            for duplicado in duplicados:
+                fecha_duplicada = fecha_asunto(duplicado["subject"])
+                asunto_duplicado = f"Otra foto del conteo · {fecha_duplicada}"
+                cuerpo_duplicado = (f"Llegó otra foto del conteo del día {fecha_duplicada} de "
+                                    f"{duplicado['sender']}; no se procesó")
+                if a.simular:
+                    imprimir_envio(asunto_duplicado, cuerpo_duplicado)
+                else:
+                    guardar_estado(estado, False)
+                    enviar_correo_nuevo(asunto_duplicado, cuerpo_duplicado)
             if not elegidas:
                 hora = a.hora or dt.datetime.now().strftime("%H:%M")
                 if reservar_aviso(estado, hoy, hora, robot_hoy, hay_foto):
-                    asunto = f"Falta la foto del conteo de hoy · {hoy:%d-%m-%Y}"; cuerpo = "Falta la foto del conteo de hoy."
-                    if a.simular: imprimir_envio(asunto, cuerpo)
+                    aviso = aviso_falta_foto(hoy, hora)
+                    if a.simular: imprimir_envio(aviso["asunto"], aviso["cuerpo"], aviso["para"], aviso["cc"])
                     else:
                         guardar_estado(estado, False)
-                        enviar_correo_nuevo(asunto, cuerpo)
+                        enviar_correo_nuevo(aviso["asunto"], aviso["cuerpo"], para=aviso["para"], cc=aviso["cc"])
                 registrar("No encontró respuesta con foto."); print("No encontró respuesta con foto."); return 0
             elegido = elegidas[0]; fecha = fecha_asunto(elegido["subject"]); item = elegido["item"]
             adj = max(elegido["attachments"], key=lambda x: getattr(x["object"], "Size", 0))["object"]
@@ -549,7 +601,9 @@ def main() -> int:
         marcado = marcar_excel(wb, autos, sorted(marcas), clasificaciones, fecha)
         candidatos_apc = codigos_para_apc(marcas, clasificaciones)
         if not a.simular:  # se anota antes de actuar: un error a medio camino nunca repite correos a vendedores
-            estado["trabajados"].append(fecha); guardar_estado(estado, False)
+            estado["trabajados"].append(fecha)
+            estado["procesados"][fecha] = str(elegido.get("id", "")) if item is not None else ""
+            guardar_estado(estado, False)
         from apc_entrega import entregar_en_apc
         try:
             resultados_apc = entregar_en_apc(candidatos_apc, hacer=not a.simular) if candidatos_apc else {}
