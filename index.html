@@ -748,14 +748,14 @@ const defaultDocs = [
     const margenFlotaPesos = margenFlotaLista - cesAplicado;
     const margenFlotaPct = (trFlota && b2b && b2b.plSinIva > 0) ? margenFlotaPesos / b2b.plSinIva : 0;
 
-    // Base de Permiso e Impuesto Verde: el neto que va en la factura. En flota es el precio
-    // del tramo (ya neto), NO el precio retail: antes se usaba siempre el retail y en flota
-    // ambos impuestos salian inflados.
-    // El Impuesto Verde, en cambio, va sobre el precio de venta CON IVA (asi lo calcula el
-    // SII). Verificado 14-09-2026: 5008 Hybrid PG9682E61024S00-2, valor $26.490.000 -> 5,94 UTM
-    // -> $426.023 en la calculadora del SII. Antes se usaba el neto y salia ~16% mas bajo.
-    const precioIvaImpVerde = (esFlota && trFlota) ? precioFlotaConIva : precioAuto;
-    const netoImpuestos = (esFlota && trFlota) ? precioFlotaNeto : precioNeto;
+    // Base de Permiso e Impuesto Verde: vehículo más accesorios, porque los accesorios se
+    // facturan con IVA incluido (también el Grabado fijo de $35.000). En flota se usa el
+    // precio del tramo, no el retail. El Permiso toma la base neta y el Impuesto Verde la
+    // base con IVA, como exige el SII.
+    const precioIvaImpVerde = ((esFlota && trFlota) ? precioFlotaConIva : precioAuto) + totalAcc;
+    const netoImpuestos = (esFlota && trFlota)
+      ? precioFlotaNeto + Math.round(totalAcc / 1.19)
+      : Math.round(precioIvaImpVerde / 1.19);
 
     // ─── PERMISO DE CIRCULACIÓN PROPORCIONAL (auto nuevo) ─────────────────────
     // Base: el valor neto sin IVA (mismo que ve el cliente como "Neto sin IVA").
