@@ -1,4 +1,12 @@
+import pytest
+
 import vitrina_quilin as v
+
+
+@pytest.fixture(autouse=True)
+def sin_pausa_real(tmp_path, monkeypatch):
+    """Ninguna prueba depende del archivo de pausa real."""
+    monkeypatch.setattr(v, "PAUSA", tmp_path / "pausa_vitrina.txt")
 
 
 def auto(marca, modelo, estado="Disponible", bodega="KAR-LOGISTICS", vin="VR3XXXXXXXX000001", dias=10,
@@ -106,3 +114,42 @@ def test_dictado_respeta_version_y_aircross():
     assert nombre.startswith("C5 Aircross") and [v.vin_de(f) for f in cands] == ["G3"]
     texto = v.correr(False, dictado=["2008 GT", "Traveller"], roma=RomaFalsa(), descargas=([], kar))
     assert "G2" in texto and "Traveller: no hay en KAR" in texto
+
+
+TEXTO_PAUSA = "VITRINA QUILÍN · solicitudes a KAR en pausa por orden de Miguel. No se pidió ningún auto."
+
+
+@pytest.mark.parametrize("dictado", [None, ["2008 GT"]])
+def test_pausa_no_lee_ni_conecta_ni_crea(monkeypatch, dictado):
+    def prohibido(*_):
+        raise AssertionError("con pausa no se leen descargas ni se conecta a Roma")
+
+    v.PAUSA.touch()
+    monkeypatch.setattr(v, "leer_descargas", prohibido)
+    monkeypatch.setattr(v, "Roma", prohibido)
+    assert v.correr(True, dictado=dictado) == TEXTO_PAUSA
+
+    roma = RomaFalsa()
+    monkeypatch.setattr(roma, "solicitudes", prohibido)
+    kar = [auto("PEUGEOT", "Nuevo 2008", vin="H1", version="2008 GT")]
+    assert v.correr(True, dictado=dictado, roma=roma, descargas=([], kar)) == TEXTO_PAUSA
+    assert roma.creados == []
+
+
+@pytest.mark.parametrize("dictado", [None, ["2008 GT"]])
+def test_pausa_no_cambia_el_ensayo(dictado):
+    kar = [auto("PEUGEOT", "Nuevo 2008", vin="I1", version="2008 GT")]
+    sin_pausa = v.correr(False, dictado=dictado, roma=RomaFalsa(), descargas=([], kar))
+    v.PAUSA.touch()
+    roma = RomaFalsa()
+    assert v.correr(False, dictado=dictado, roma=roma, descargas=([], kar)) == sin_pausa
+    assert "ENSAYO" in sin_pausa and "I1" in sin_pausa and roma.creados == []
+
+
+@pytest.mark.parametrize("dictado", [None, ["2008 GT"]])
+def test_sin_pausa_sigue_pidiendo(dictado):
+    kar = [auto("PEUGEOT", "Nuevo 2008", vin="J1", version="2008 GT")]
+    roma = RomaFalsa()
+    texto = v.correr(True, dictado=dictado, roma=roma, descargas=([], kar))
+    assert [v.vin_de(f) for f in roma.creados] == ["J1"]
+    assert texto != TEXTO_PAUSA and "J1" in texto
