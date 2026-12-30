@@ -7,6 +7,7 @@ Plan aprobado: OS/work/vitrina-automatica (handshake, scavenge y mapping del 05-
 - Se pide el auto de KAR con más días en bodega; si Roma dice "ya se encuentra tomado", el siguiente.
 - Landtrek, Rifter y C5 Aircross no se piden solos (test car); se pueden dictar con --dictar.
 - Nunca escribe a nadie ni muestra costo, margen, bono ni precio de compra.
+- Para pausar las solicitudes, crear C:\\Proyectos\\app-deal\\pausa_vitrina.txt; para reanudar, borrarlo.
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import actualizar_stock_apc as apc  # noqa: E402  (lector del xls de APC)
 
 ROMA_ENV = Path(r"C:\Proyectos\vigia-roma\.env")
+PAUSA = Path(r"C:\Proyectos\app-deal\pausa_vitrina.txt")  # si existe, no se pide ningún auto
 CTRL = "/php/controller/controller.trasladoNoVenta.php"
 DESTINO_QUILIN = "52"   # STOCK CITROEN QUILIN (también para Peugeot)
 ORIGEN_KAR = "53"       # KAR-LOGISTICS
@@ -253,6 +255,8 @@ def leer_descargas() -> tuple[list[dict], list[dict]]:
 
 def correr(escribir: bool, dictado: list[str] | None = None, roma: Roma | None = None,
            descargas: tuple[list[dict], list[dict]] | None = None) -> str:
+    if escribir and PAUSA.exists():
+        return "VITRINA QUILÍN · solicitudes a KAR en pausa por orden de Miguel. No se pidió ningún auto."
     quilin, kar = descargas or leer_descargas()
     roma = roma or Roma()
     cupos, desconocidos = cruzar(quilin, kar, roma.solicitudes())
